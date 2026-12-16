@@ -1,6 +1,7 @@
 import raylib_nb as rl
 from dataclasses import dataclass
 from openpilot.common.constants import CV
+from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.multilang import tr
@@ -35,6 +36,8 @@ class Colors:
   DISENGAGED = rl.Color(145, 155, 149, 255)
   OVERRIDE = rl.Color(145, 155, 149, 255)  # Added
   ENGAGED = rl.Color(128, 216, 166, 255)
+  GAS = rl.Color(128, 216, 166, 255)
+  BRAKE = rl.Color(255, 95, 95, 255)
   GREY = rl.Color(166, 166, 166, 255)
   DARK_GREY = rl.Color(114, 114, 114, 255)
   BLACK_TRANSLUCENT = rl.Color(0, 0, 0, 166)
@@ -57,6 +60,8 @@ class HudRenderer(Widget):
     self.is_cruise_available: bool = True
     self.set_speed: float = SET_SPEED_NA
     self.speed: float = 0.0
+    self.speed_color: rl.Color = COLORS.WHITE
+    self._a_ego_filter = FirstOrderFilter(0.0, 0.5, 1 / gui_app.target_fps)
     self.v_ego_cluster_seen: bool = False
 
     self._font_semi_bold: rl.Font = gui_app.font(FontWeight.SEMI_BOLD)
@@ -70,6 +75,8 @@ class HudRenderer(Widget):
       self.is_cruise_set = False
       self.set_speed = SET_SPEED_NA
       self.speed = 0.0
+      self._a_ego_filter.x = 0.0
+      self.speed_color = COLORS.WHITE
       return
 
     car_state = sm['carState']
@@ -86,6 +93,18 @@ class HudRenderer(Widget):
     v_ego = v_ego_cluster if self.v_ego_cluster_seen else car_state.vEgo
     speed_conversion = CV.MS_TO_KPH if ui_state.is_metric else CV.MS_TO_MPH
     self.speed = max(0.0, v_ego * speed_conversion)
+
+    a_ego_filt = self._a_ego_filter.update(car_state.aEgo)
+    if ui_state.status in (UIStatus.ENGAGED, UIStatus.OVERRIDE):
+      if car_state.brakePressed or a_ego_filt < -0.30:
+        self.speed_color = COLORS.BRAKE
+      elif car_state.gasPressed or a_ego_filt > 0.30:
+        self.speed_color = COLORS.GAS
+      elif abs(a_ego_filt) < 0.10:
+        self.speed_color = COLORS.WHITE
+    else:
+      self._a_ego_filter.x = 0.0
+      self.speed_color = COLORS.WHITE
 
   def _render(self, rect: rl.Rectangle) -> None:
     """Render HUD elements to the screen."""
@@ -152,7 +171,7 @@ class HudRenderer(Widget):
     speed_text = str(round(self.speed))
     speed_text_size = measure_text_cached(self._font_bold, speed_text, FONT_SIZES.current_speed)
     speed_pos = rl.Vector2(rect.x + rect.width / 2 - speed_text_size.x / 2, 180 - speed_text_size.y / 2)
-    rl.draw_text_ex(self._font_bold, speed_text, speed_pos, FONT_SIZES.current_speed, 0, COLORS.WHITE)
+    rl.draw_text_ex(self._font_bold, speed_text, speed_pos, FONT_SIZES.current_speed, 0, self.speed_color)
 
     unit_text = tr("km/h") if ui_state.is_metric else tr("mph")
     unit_text_size = measure_text_cached(self._font_medium, unit_text, FONT_SIZES.speed_unit)

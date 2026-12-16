@@ -16,6 +16,20 @@ DESCRIPTIONS = {
     "Your attention is required at all times to use this feature."
   ),
   "DisengageOnAccelerator": tr_noop("When enabled, pressing the accelerator pedal will disengage openpilot."),
+  "JvePilotAccControl": tr_noop(
+    "Use jvePilot hybrid speed control to automatically adjust your vehicle's Adaptive Cruise Control set speed " +
+    "for upcoming curves, traffic, and smooth Eco acceleration using virtual steering wheel cruise buttons. " +
+    "When disabled (default), the vehicle's stock Adaptive Cruise Control manages speed. " +
+    "Chrysler/Jeep/Dodge/Ram only. Changes take effect the next time you engage."
+  ),
+  "JvePilotAutoResume": tr_noop("Automatically press ACC Resume when your vehicle comes to a complete stop behind a lead vehicle and traffic starts moving."),
+  "JvePilotAccBraking": tr_noop(
+    "When slowing for traffic, set the ACC speed below the target speed so the vehicle starts slowing sooner. " +
+    "Set speed is only lowered for leads the driving model is confident about."
+  ),
+  "JvePilotSlowInTurns": tr_noop("Automatically reduce ACC set speed when approaching and driving through curves."),
+  "JvePilotAutoFollow": tr_noop("Automatically adjust ACC follow distance bars and time gap based on vehicle speed."),
+  "JvePilotAccEco": tr_noop("Limit how far above your current speed openpilot sets the ACC target speed when accelerating for smoother throttle response."),
   "LongitudinalPersonality": tr_noop(
     "Standard is recommended. Aggressive follows closer, with firmer gas and braking. " +
     "Relaxed follows at the same distance as Standard, with gentler acceleration. " +
@@ -49,6 +63,24 @@ class TogglesLayout(Widget):
         lambda: tr("Disengage on Accelerator Pedal"),
         DESCRIPTIONS["DisengageOnAccelerator"],
         "disengage_on_accelerator.png",
+        False,
+      ),
+      "JvePilotAccControl": (
+        lambda: tr("jvePilot ACC Speed Control"),
+        DESCRIPTIONS["JvePilotAccControl"],
+        "speed_limit.png",
+        False,
+      ),
+      "JvePilotAutoResume": (
+        lambda: tr("jvePilot Auto Resume from Stop"),
+        DESCRIPTIONS["JvePilotAutoResume"],
+        "speed_limit.png",
+        False,
+      ),
+      "JvePilotAccBraking": (
+        lambda: tr("jvePilot ACC Braking"),
+        DESCRIPTIONS["JvePilotAccBraking"],
+        "speed_limit.png",
         False,
       ),
       "IsLdwEnabled": (
@@ -90,6 +122,33 @@ class TogglesLayout(Widget):
       button_width=255,
       callback=self._set_longitudinal_personality,
       selected_index=self._params.get("LongitudinalPersonality", return_default=True),
+      icon="speed_limit.png"
+    )
+    self._jve_slow_in_turns_setting = multiple_button_item(
+      lambda: tr("jvePilot Slow in Turns"),
+      lambda: tr(DESCRIPTIONS["JvePilotSlowInTurns"]),
+      buttons=[lambda: tr("Off"), lambda: tr("Relaxed"), lambda: tr("Standard"), lambda: tr("Aggressive")],
+      button_width=190,
+      callback=lambda idx: self._params.put("JvePilotSlowInTurns", idx, block=True),
+      selected_index=self._params.get("JvePilotSlowInTurns", return_default=True),
+      icon="speed_limit.png"
+    )
+    self._jve_auto_follow_setting = multiple_button_item(
+      lambda: tr("jvePilot Auto Follow"),
+      lambda: tr(DESCRIPTIONS["JvePilotAutoFollow"]),
+      buttons=[lambda: tr("Off"), lambda: tr("Relaxed"), lambda: tr("Standard"), lambda: tr("Aggressive")],
+      button_width=190,
+      callback=lambda idx: self._params.put("JvePilotAutoFollow", idx, block=True),
+      selected_index=self._params.get("JvePilotAutoFollow", return_default=True),
+      icon="speed_limit.png"
+    )
+    self._jve_acc_eco_setting = multiple_button_item(
+      lambda: tr("jvePilot ACC Eco"),
+      lambda: tr(DESCRIPTIONS["JvePilotAccEco"]),
+      buttons=[lambda: tr("Off"), lambda: tr("Eco 1"), lambda: tr("Eco 2")],
+      button_width=255,
+      callback=lambda idx: self._params.put("JvePilotAccEco", idx, block=True),
+      selected_index=self._params.get("JvePilotAccEco", return_default=True),
       icon="speed_limit.png"
     )
 
@@ -134,6 +193,10 @@ class TogglesLayout(Widget):
       if param == "DisengageOnAccelerator":
         self._toggles["LongitudinalPersonality"] = self._long_personality_setting
         self._toggles["InitialCruiseSpeedKph"] = self._initial_cruise_speed
+      elif param == "JvePilotAccBraking":
+        self._toggles["JvePilotSlowInTurns"] = self._jve_slow_in_turns_setting
+        self._toggles["JvePilotAutoFollow"] = self._jve_auto_follow_setting
+        self._toggles["JvePilotAccEco"] = self._jve_acc_eco_setting
 
     self._scroller = Scroller(list(self._toggles.values()), line_separator=True, spacing=0)
 
@@ -155,25 +218,41 @@ class TogglesLayout(Widget):
     ui_state.update_params()
     self._initial_cruise_speed.action_item.refresh()
 
+    jve_available = self._jve_available()
+    jve_enabled = jve_available and self._params.get_bool("JvePilotAccControl")
     if ui_state.CP is not None:
-      self._long_personality_setting.action_item.set_enabled(ui_state.has_longitudinal_control)
+      self._long_personality_setting.action_item.set_enabled(ui_state.has_longitudinal_control or jve_enabled)
 
     # TODO: make a param control list item so we don't need to manage internal state as much here
-    # refresh toggles from params to mirror external changes
+    # refresh toggles from params to mirror external changes (before applying jvePilot enable states below)
     for param in self._toggle_defs:
       self._toggles[param].action_item.set_state(self._params.get_bool(param))
+
+    # jvePilot settings only apply to Chrysler/FCA cars using stock ACC
+    self._toggles["JvePilotAccControl"].action_item.set_enabled(jve_available)
+    self._toggles["JvePilotAutoResume"].action_item.set_enabled(jve_available)
+    self._toggles["JvePilotAccBraking"].action_item.set_enabled(jve_enabled)
+    self._jve_slow_in_turns_setting.action_item.set_enabled(jve_enabled)
+    self._jve_auto_follow_setting.action_item.set_enabled(jve_enabled)
+    self._jve_acc_eco_setting.action_item.set_enabled(jve_enabled)
 
     # these toggles need restart, block while engaged
     for toggle_def in self._toggle_defs:
       if self._toggle_defs[toggle_def][3] and toggle_def not in self._locked_toggles:
         self._toggles[toggle_def].action_item.set_enabled(not ui_state.engaged)
 
+  def _jve_available(self) -> bool:
+    CP = ui_state.CP
+    if CP is None:
+      return True  # car not known yet (offroad before first drive); settings are still scoped at runtime
+    return CP.brand == "chrysler" and CP.pcmCruise and not CP.openpilotLongitudinalControl
+
   def _render(self, rect):
     self._scroller.render(rect)
 
   def _toggle_callback(self, state: bool, param: str):
     self._params.put_bool(param, state, block=True)
-    if param == "IsMetric":
+    if param in ("IsMetric", "JvePilotAccControl"):
       self._update_toggles()
 
     if self._toggle_defs[param][3]:

@@ -20,6 +20,7 @@ from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
+from openpilot.selfdrive.controls.lib.jvepilot import jve_supported
 
 REPLAY = "REPLAY" in os.environ
 
@@ -151,6 +152,10 @@ class Car:
     self.params.put("CarParamsPersistent", cp_bytes)
 
     self.v_cruise_helper = VCruiseHelper(self.CP)
+    # jvePilot toggle is only applied while disengaged so the tracked set speed can't jump mid-drive
+    self.jve_supported = jve_supported(self.CP)
+    self.jve_acc_control_param = self.params.get_bool("JvePilotAccControl")
+    self.v_cruise_helper.jve_acc_control = self.jve_acc_control_param
 
     self.is_metric = self.params.get_bool("IsMetric")
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
@@ -181,6 +186,8 @@ class Car:
     if can_rcv_valid and REPLAY:
       self.can_log_mono_time = messaging.log_from_bytes(can_strs[0]).logMonoTime
 
+    if not self.sm['carControl'].enabled:
+      self.v_cruise_helper.jve_acc_control = self.jve_acc_control_param
     self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric)
     if self.sm['carControl'].enabled and not self.CC_prev.enabled:
       # Use CarState w/ buttons from the step selfdrived enables on
@@ -257,6 +264,7 @@ class Car:
   def params_thread(self, evt):
     while not evt.is_set():
       self.is_metric = self.params.get_bool("IsMetric")
+      self.jve_acc_control_param = self.params.get_bool("JvePilotAccControl")
       self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
       time.sleep(0.1)
 

@@ -11,6 +11,7 @@ from openpilot.common.realtime import config_realtime_process, DT_CTRL, Priority
 from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
+from opendbc.car.chrysler.values import CUSW_CARS
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
@@ -19,6 +20,8 @@ from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, S
 from openpilot.selfdrive.controls.lib.latcontrol_curvature import LatControlCurvature
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
+from openpilot.selfdrive.controls.lib.jvepilot import (AUTO_FOLLOW_DWELL_FRAMES, get_jve_target_speed, jve_supported,
+                                                       update_auto_follow_bars)
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
@@ -46,6 +49,15 @@ class Controls:
     self.steer_limited_by_safety = False
     self.curvature = 0.0
     self.desired_curvature = 0.0
+    self.jve_supported = jve_supported(self.CP)
+    self.jve_acc_control = self.jve_supported and self.params.get_bool("JvePilotAccControl")
+    self.jve_auto_resume = self.params.get_bool("JvePilotAutoResume")
+    self.jve_acc_braking = self.params.get_bool("JvePilotAccBraking")
+    self.jve_acc_eco = self.params.get("JvePilotAccEco", return_default=True)
+    self.jve_auto_follow = self.params.get("JvePilotAutoFollow", return_default=True)
+    self.jve_follow_bars = 2
+    self.jve_follow_dwell = 0
+    self.jve_auto_follow_override = False
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -64,6 +76,14 @@ class Controls:
 
   def update(self):
     self.sm.update(15)
+    if self.sm.frame % 100 == 0:
+      # Main jvePilot toggle only takes effect while disengaged
+      if not self.sm['selfdriveState'].enabled:
+        self.jve_acc_control = self.jve_supported and self.params.get_bool("JvePilotAccControl")
+      self.jve_auto_resume = self.params.get_bool("JvePilotAutoResume")
+      self.jve_acc_braking = self.params.get_bool("JvePilotAccBraking")
+      self.jve_acc_eco = self.params.get("JvePilotAccEco", return_default=True)
+      self.jve_auto_follow = self.params.get("JvePilotAutoFollow", return_default=True)
     if self.sm.updated["extrinsicsCalibration"]:
       self.pose_calibrator.feed_extrinsics_calibration(self.sm['extrinsicsCalibration'])
     if self.sm.updated["deviceMotion"]:
@@ -96,7 +116,8 @@ class Controls:
     CC.enabled = self.sm['selfdriveState'].enabled
 
     # Check which actuators can be enabled
-    standstill = abs(CS.vEgo) <= max(self.CP.minSteerSpeed, 0.3) or CS.standstill
+    min_steer_speed = (self.CP.minSteerSpeed - 2.0) if (self.CP.carFingerprint in CUSW_CARS and not CS.lowSpeedAlert) else self.CP.minSteerSpeed
+    standstill = abs(CS.vEgo) <= max(min_steer_speed, 0.3) or CS.standstill
     CC.latActive = self.sm['selfdriveState'].active and not CS.steerFaultTemporary and not CS.steerFaultPermanent and \
                    (not standstill or self.CP.steerAtStandstill)
     CC.longActive = CC.enabled and not any(e.overrideLongitudinal for e in self.sm['onroadEvents']) and self.CP.openpilotLongitudinalControl
@@ -117,6 +138,12 @@ class Controls:
     # accel PID loop
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
     actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits))
+
+    # jvePilot hybrid ACC target speed (used by CarController to modulate stock ACC set speed via cruise buttons)
+    if self.jve_acc_control:
+      actuators.speed = get_jve_target_speed(CS, long_plan, model_v2, self.jve_acc_eco, self.jve_acc_braking)
+    else:
+      actuators.speed = 0.0
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage
@@ -161,13 +188,40 @@ class Controls:
     CC.cruiseControl.override = CC.enabled and not CC.longActive and self.CP.openpilotLongitudinalControl
     CC.cruiseControl.cancel = CS.cruiseState.enabled and (not CC.enabled or not self.CP.pcmCruise)
     CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and not self.sm['longitudinalPlan'].shouldStop
+    if self.jve_supported:
+      # jvePilot Auto Resume toggle and pedal/fault guards only apply to Chrysler stock-ACC cars
+      CC.cruiseControl.resume = (CC.cruiseControl.resume and self.jve_auto_resume and
+                                 not CS.brakePressed and not CS.gasPressed and not CS.accFaulted)
 
     hudControl = CC.hudControl
     hudControl.setSpeed = float(CS.vCruiseCluster * CV.KPH_TO_MS)
     hudControl.speedVisible = CC.enabled
     hudControl.lanesVisible = CC.enabled
     hudControl.leadVisible = self.sm['longitudinalPlan'].hasLead
-    hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
+    if not CC.enabled or not CS.cruiseState.enabled:
+      self.jve_auto_follow_override = False
+      self.jve_follow_dwell = 0
+    elif any(not be.pressed and be.type == car.CarState.ButtonEvent.Type.gapAdjustCruise for be in CS.buttonEvents):
+      # Any manual distance button press hands follow distance back to the driver until the next engagement
+      self.jve_auto_follow_override = True
+      self.jve_follow_dwell = 0
+
+    if self.jve_acc_control and self.jve_auto_follow in (1, 2, 3) and not self.jve_auto_follow_override:
+      desired_bars = update_auto_follow_bars(self.jve_follow_bars, CS.vEgo, self.jve_auto_follow)
+      if desired_bars != self.jve_follow_bars:
+        self.jve_follow_dwell += 1
+        if self.jve_follow_dwell >= AUTO_FOLLOW_DWELL_FRAMES:
+          self.jve_follow_bars = desired_bars
+          self.jve_follow_dwell = 0
+      else:
+        self.jve_follow_dwell = 0
+      hudControl.leadDistanceBars = self.jve_follow_bars
+    elif self.jve_acc_control:
+      self.jve_follow_dwell = 0
+      hudControl.leadDistanceBars = 0
+    else:
+      self.jve_follow_dwell = 0
+      hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
 
     hudControl.rightLaneVisible = True

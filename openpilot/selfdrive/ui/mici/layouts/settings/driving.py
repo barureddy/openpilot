@@ -25,6 +25,9 @@ class DrivingLayoutMici(NavScroller):
                                  description="Warn when you drift across a detected lane line.\n" +
                                              "Only above 31 mph (50 km/h), with no turn signal.")
     always_on_dm_toggle = BigParamControl("always-on driver monitor", "AlwaysOnDM", description="Monitor the driver even when openpilot is not engaged.")
+    self._jve_acc_control_toggle = BigParamControl("jvepilot acc control", "JvePilotAccControl",
+                                                   toggle_callback=lambda _: self._update_toggles(),
+                                                   description="Use jvePilot hybrid speed control to adjust your Chrysler/FCA stock ACC set speed.")
     enable_openpilot = BigParamControl("enable openpilot", "OpenpilotEnabledToggle", toggle_callback=restart_needed_callback,
                                        description="Enable to use openpilot driver assistance.\n" +
                                                    "Disable to use your car's stock driver assistance.")
@@ -32,6 +35,7 @@ class DrivingLayoutMici(NavScroller):
     self._scroller.add_widgets([
       self._personality_toggle,
       self._initial_cruise_speed,
+      self._jve_acc_control_toggle,
       always_on_dm_toggle,
       ldw_toggle,
       enable_openpilot,
@@ -39,6 +43,7 @@ class DrivingLayoutMici(NavScroller):
 
     # Toggle lists
     self._refresh_toggles = (
+      ("JvePilotAccControl", self._jve_acc_control_toggle),
       ("IsLdwEnabled", ldw_toggle),
       ("AlwaysOnDM", always_on_dm_toggle),
       ("OpenpilotEnabledToggle", enable_openpilot),
@@ -66,12 +71,24 @@ class DrivingLayoutMici(NavScroller):
     super().show_event()
     self._update_toggles()
 
+  @staticmethod
+  def _jve_available() -> bool:
+    CP = ui_state.CP
+    if CP is None:
+      return True
+    return CP.brand == "chrysler" and CP.pcmCruise and not CP.openpilotLongitudinalControl
+
   def _update_toggles(self):
     ui_state.update_params()
     self._initial_cruise_speed.refresh()
 
+    jve_available = self._jve_available()
+    jve_enabled = jve_available and ui_state.params.get_bool("JvePilotAccControl")
+    self._jve_acc_control_toggle.set_visible(jve_available)
+    self._jve_acc_control_toggle.set_enabled(jve_available)
+
     if ui_state.CP is not None:
-      self._personality_toggle.set_visible(ui_state.has_longitudinal_control)
+      self._personality_toggle.set_visible(ui_state.has_longitudinal_control or jve_enabled)
 
     # Refresh toggles from params to mirror external changes
     for key, item in self._refresh_toggles:

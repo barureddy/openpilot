@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import math
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
@@ -14,6 +15,7 @@ from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import Longi
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
 from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, should_stop
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
+from openpilot.selfdrive.controls.lib.jvepilot import BARS_TO_PERSONALITY, jve_supported
 from openpilot.common.swaglog import cloudlog
 
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
@@ -21,6 +23,29 @@ J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
 A_FORCE_DECEL_MIN = -1.2  # unresponsive driver, soft disable
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
+_A_LAT_TURN_MAX = 2.0   # m/s^2 comfortable lateral acceleration limit for jvePilot slow-in-turns
+_A_TURN_DECEL = 1.2     # m/s^2 comfortable lookahead deceleration approaching a turn
+_TURN_PROFILE_SCALE = {1: 0.8, 2: 1.0, 3: 1.2}  # 1: Relaxed (Slower), 2: Standard, 3: Aggressive (Faster)
+
+
+def get_turn_speed_limit(model_msg, v_ego: float, turn_profile: int = 2) -> float:
+  if turn_profile <= 0 or len(model_msg.orientationRate.z) == 0 or len(model_msg.velocity.x) == 0:
+    return V_CRUISE_MAX * CV.KPH_TO_MS
+
+  ay_max = _A_LAT_TURN_MAX * _TURN_PROFILE_SCALE.get(turn_profile, 1.0)
+  v_turn_min = V_CRUISE_MAX * CV.KPH_TO_MS
+  n_pts = min(len(model_msg.orientationRate.z), len(model_msg.velocity.x), len(ModelConstants.T_IDXS))
+  for i in range(n_pts):
+    v_pred = max(float(model_msg.velocity.x[i]), 3.0)
+    yaw_rate = abs(float(model_msg.orientationRate.z[i]))
+    curvature = yaw_rate / v_pred
+    if curvature > 1e-4:
+      v_curve = math.sqrt(ay_max / curvature)
+      t_lookahead = max(ModelConstants.T_IDXS[i] - 1.0, 0.0)
+      dist = max(v_ego * t_lookahead, 0.0)
+      v_allowed = math.sqrt(v_curve ** 2 + 2.0 * _A_TURN_DECEL * dist)
+      v_turn_min = min(v_turn_min, v_allowed)
+  return v_turn_min
 
 
 def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=A_CRUISE_MIN):
@@ -39,6 +64,9 @@ class LongitudinalPlanner:
     self.dt = dt
     self.accel_boost = AccelBoost()
     self.curve_speed = CurveSpeed(dt)
+    self.jve_supported = jve_supported(CP)
+    self.jve_acc_control = False
+    self.jve_slow_in_turns = 2
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -54,6 +82,11 @@ class LongitudinalPlanner:
     personality = sm['selfdriveState'].personality
     v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
     v_cruise = v_cruise_kph * CV.KPH_TO_MS
+    cc_seen = sm.seen['carControl'] if hasattr(sm, 'seen') else ('carControl' in sm)
+    cc_jve_active = (sm['carControl'].actuators.speed > 0) if cc_seen else self.jve_acc_control
+    jve_active = self.jve_supported and cc_jve_active
+    if jve_active:
+      v_cruise = min(v_cruise, get_turn_speed_limit(sm['modelV2'], v_ego, self.jve_slow_in_turns))
     a_cruise_min = A_CRUISE_MIN
     if sm['controlsState'].forceDecel:
       v_cruise = 0.0
@@ -80,13 +113,21 @@ class LongitudinalPlanner:
     # No change cost when user is controlling the speed, or when standstill
     prev_accel_constraint = not (reset_state or sm['carState'].standstill)
 
-    self.mpc.set_weights(prev_accel_constraint, personality=personality)
+    if jve_active and cc_seen:
+      # Follow the stock ACC bar setting that controlsd's Auto Follow requests (0 = driver/manual, keep personality)
+      mpc_personality = BARS_TO_PERSONALITY.get(int(sm['carControl'].hudControl.leadDistanceBars), personality)
+    else:
+      mpc_personality = personality
+
+    self.mpc.set_weights(prev_accel_constraint, personality=mpc_personality)
     if self.CP.openpilotLongitudinalControl:
       self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
-      self.mpc.update(sm['modelV2'], sm['radarState'], personality=personality)
+      self.mpc.update(sm['modelV2'], sm['radarState'], personality=mpc_personality)
     else:
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
-      self.mpc.update(None, sm['radarState'], personality=personality)
+      # jvePilot hybrid ACC feeds modelV2 leads into MPC for openpilot 1.0 E2E lead-accel fusion
+      model_v2 = sm['modelV2'] if (jve_active and len(sm['modelV2'].leadsV3) >= 2) else None
+      self.mpc.update(model_v2, sm['radarState'], personality=mpc_personality)
 
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
     self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.a_solution)
