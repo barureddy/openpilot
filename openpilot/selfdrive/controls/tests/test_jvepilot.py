@@ -212,13 +212,17 @@ def test_longitudinal_planner_jve_turn_limit_and_personality():
   planner.mpc.update = spy_mpc_update
 
   curved_model = log.ModelDataV2.new_message()
-  curved_model.init("leadsV3", 2)
+  curved_leads = curved_model.init("leadsV3", 2)
+  for lead in curved_leads:
+    lead.a = [0.0] * 6
   curved_model.velocity.x = [20.0] * 33
   curved_model.orientationRate.z = [0.25] * 33  # strong turn: ay = 5 m/s^2 > 2.0 m/s^2
   curved_model.action.desiredAcceleration = 1.0
 
   straight_model = log.ModelDataV2.new_message()
-  straight_model.init("leadsV3", 2)
+  straight_leads = straight_model.init("leadsV3", 2)
+  for lead in straight_leads:
+    lead.a = [0.0] * 6
   straight_model.velocity.x = [20.0] * 33
   straight_model.orientationRate.z = [0.0] * 33
   straight_model.action.desiredAcceleration = 1.0
@@ -298,7 +302,9 @@ def test_longitudinal_planner_jve_turn_limit_and_personality():
 
   # 5. Openpilot 1.0 E2E candidate (modelV2.action.desiredAcceleration + shouldStop) & forceDecel (A_FORCE_DECEL_MIN)
   e2e_stop_model = log.ModelDataV2.new_message()
-  e2e_stop_model.init("leadsV3", 2)
+  e2e_leads = e2e_stop_model.init("leadsV3", 2)
+  for lead in e2e_leads:
+    lead.a = [0.0] * 6
   e2e_stop_model.velocity.x = [10.0] * 33
   e2e_stop_model.orientationRate.z = [0.0] * 33
   e2e_stop_model.action.desiredAcceleration = -1.2
@@ -313,6 +319,56 @@ def test_longitudinal_planner_jve_turn_limit_and_personality():
   for _ in range(20):
     planner.update(make_sm(straight_model, bars=2, include_car_control=True, force_decel=True))
   assert planner.a_cruise < -0.5  # uses v1.0 A_FORCE_DECEL_MIN (-1.2) rather than -0.5
+
+  # 6. Partial leadsV3 (empty lead.a lists) safely passes None into mpc.update instead of crashing np.interp
+  partial_model = log.ModelDataV2.new_message()
+  partial_model.init("leadsV3", 2)
+  partial_model.velocity.x = [20.0] * 33
+  partial_model.orientationRate.z = [0.0] * 33
+  planner.update(make_sm(partial_model, bars=2, include_car_control=True))
+  assert seen_mpc_inputs[-1] is None
+
+  # 7. Banked curve roll compensation in get_turn_speed_limit raises allowed turn speed
+  from openpilot.selfdrive.controls.lib.longitudinal_planner import get_turn_speed_limit
+  v_flat = get_turn_speed_limit(curved_model.as_reader(), v_ego=20.0, turn_profile=2, roll=0.0)
+  v_banked = get_turn_speed_limit(curved_model.as_reader(), v_ego=20.0, turn_profile=2, roll=0.1)
+  assert v_banked > v_flat
+
+  # 8. Stock-ACC get_cruise_accel uses v_ego directly even when init_v=0.0 != v_ego=20.0
+  planner_cold = LongitudinalPlanner(CP, init_v=0.0)
+  planner_cold.jve_acc_control = True
+  planner_cold.jve_slow_in_turns = 2
+  planner_cold.update(make_sm(curved_model, bars=2, include_car_control=True))
+  assert planner_cold.a_cruise < 0.0
+
+
+def test_e2e_speed_toggle_and_chatter_deadband():
+  # e2e_speed=False ignores E2E slowdowns/stops and targets v_cruise (or v_ego + eco_headroom when accelerating)
+  CS, plan, model = _inputs(v_ego=25.0, v_cruise_kph=112.7, acc_set_kph=112.7,
+                            a_target=-0.5, plan_v=18.0, source="e2e")
+  plan_rw = log.LongitudinalPlan.new_message(**plan.to_dict())
+  plan_rw.shouldStop = True
+  model_rw = log.ModelDataV2.new_message(**model.to_dict())
+  model_rw.velocity.x = [18.0] * 33
+  v_cruise_only = get_jve_target_speed(CS, plan_rw.as_reader(), model_rw.as_reader(),
+                                       eco=1, acc_braking=True, e2e_speed=False)
+  assert abs(v_cruise_only - (25.0 + 3.0)) < 1e-3
+
+  # e2e_speed=True highway chatter deadband: mild E2E dip (a=-0.05, v_traj=v_ego-0.3) holds current set speed
+  CS_hwy, plan_hwy, model_hwy = _inputs(v_ego=25.0, v_cruise_kph=112.7, acc_set_kph=112.7,
+                                        a_target=-0.05, plan_v=24.7, source="e2e")
+  model_hwy_rw = log.ModelDataV2.new_message(**model_hwy.to_dict())
+  model_hwy_rw.velocity.x = [24.7] * 33
+  v_hwy = get_jve_target_speed(CS_hwy, plan_hwy, model_hwy_rw.as_reader(),
+                               eco=1, acc_braking=True, e2e_speed=True)
+  assert abs(v_hwy - 112.7 * CV.KPH_TO_MS) < 1e-3
+
+  # Deeper E2E slowdown (v_traj < v_ego - 1.0) lowers target speed even if a_target is still > -0.1
+  model_deep = log.ModelDataV2.new_message(**model_hwy.to_dict())
+  model_deep.velocity.x = [23.5] * 33
+  v_deep = get_jve_target_speed(CS_hwy, plan_hwy, model_deep.as_reader(),
+                                eco=1, acc_braking=True, e2e_speed=True)
+  assert abs(v_deep - 23.5) < 1e-3
 
 
 def test_e2e_uses_springbock_model_velocity_x():

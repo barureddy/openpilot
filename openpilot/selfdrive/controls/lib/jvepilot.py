@@ -56,7 +56,8 @@ def update_auto_follow_bars(bars: int, v_ego: float, profile: int) -> int:
   return bars
 
 
-def get_jve_target_speed(CS, long_plan, model_v2, eco: int, acc_braking: bool, radar_lead_distance: float = 0.0) -> float:
+def get_jve_target_speed(CS, long_plan, model_v2, eco: int, acc_braking: bool,
+                         radar_lead_distance: float = 0.0, e2e_speed: bool = True) -> float:
   """Target stock-ACC set speed (m/s) that CarController steers toward with virtual button presses.
 
   Never exceeds the driver's max (CS.vCruise). Lowers the set speed for curves/traffic from the plan, optionally
@@ -79,6 +80,11 @@ def get_jve_target_speed(CS, long_plan, model_v2, eco: int, acc_braking: bool, r
     return float(max(0.0, v_cruise))
   if CS.cruiseState.standstill:
     return float(max(0.0, float(CS.cruiseState.speed) if CS.cruiseState.speed > 0 else v_cruise))
+  if e2e_active and not e2e_speed:
+    # E2E speed modulation disabled: keep Cruise + Eco headroom without E2E slowdowns/stops
+    eco_headroom = ECO_HEADROOM.get(eco, ECO_HEADROOM[1])
+    return float(max(JVE_MIN_TARGET_SPEED,
+                     v_cruise if float(CS.vEgo) >= v_cruise - 2.0 else min(v_cruise, float(CS.vEgo) + eco_headroom)))
 
   a_target = float(long_plan.aTarget)
   v_ego = float(CS.vEgo)
@@ -98,8 +104,16 @@ def get_jve_target_speed(CS, long_plan, model_v2, eco: int, acc_braking: bool, r
   elif v_plan >= v_cruise - 0.5 and v_ego >= v_cruise - 2.0:
     v_target = v_cruise
   elif a_target <= 0:
-    if lead_idx is not None or e2e_active:
+    if lead_idx is not None:
       v_target = min(v_cruise, v_traj if v_traj < v_ego else max(v_plan, v_ego))
+    elif e2e_active:
+      # Highway chatter deadband: ignore mild E2E dips within 1.0 m/s of vEgo so ACC set speed doesn't oscillate
+      if v_traj < v_ego - 1.0:
+        v_target = min(v_cruise, v_traj)
+      elif CS.cruiseState.speed > 0:
+        v_target = min(v_cruise, float(CS.cruiseState.speed))
+      else:
+        v_target = min(v_cruise, max(v_plan, v_ego))
     else:
       v_target = v_cruise
   else:

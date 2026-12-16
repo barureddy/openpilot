@@ -53,6 +53,7 @@ class Controls:
     self.jve_acc_control = self.jve_supported and self.params.get_bool("JvePilotAccControl")
     self.jve_auto_resume = self.params.get_bool("JvePilotAutoResume")
     self.jve_acc_braking = self.params.get_bool("JvePilotAccBraking")
+    self.jve_e2e_speed = self.params.get_bool("JvePilotE2eSpeed")
     self.jve_acc_eco = self.params.get("JvePilotAccEco", return_default=True)
     self.jve_auto_follow = self.params.get("JvePilotAutoFollow", return_default=True)
     self.jve_follow_bars = 2
@@ -76,12 +77,13 @@ class Controls:
 
   def update(self):
     self.sm.update(15)
-    if self.sm.frame % 100 == 0:
+    if not self.sm['selfdriveState'].enabled and self.sm.frame % 20 == 0:
       # Main jvePilot toggle only takes effect while disengaged
-      if not self.sm['selfdriveState'].enabled:
-        self.jve_acc_control = self.jve_supported and self.params.get_bool("JvePilotAccControl")
+      self.jve_acc_control = self.jve_supported and self.params.get_bool("JvePilotAccControl")
+    if self.sm.frame % 100 == 0:
       self.jve_auto_resume = self.params.get_bool("JvePilotAutoResume")
       self.jve_acc_braking = self.params.get_bool("JvePilotAccBraking")
+      self.jve_e2e_speed = self.params.get_bool("JvePilotE2eSpeed")
       self.jve_acc_eco = self.params.get("JvePilotAccEco", return_default=True)
       self.jve_auto_follow = self.params.get("JvePilotAutoFollow", return_default=True)
     if self.sm.updated["extrinsicsCalibration"]:
@@ -141,7 +143,8 @@ class Controls:
 
     # jvePilot hybrid ACC target speed (used by CarController to modulate stock ACC set speed via cruise buttons)
     if self.jve_acc_control:
-      actuators.speed = get_jve_target_speed(CS, long_plan, model_v2, self.jve_acc_eco, self.jve_acc_braking)
+      actuators.speed = get_jve_target_speed(CS, long_plan, model_v2, self.jve_acc_eco, self.jve_acc_braking,
+                                             e2e_speed=self.jve_e2e_speed)
     else:
       actuators.speed = 0.0
 
@@ -201,6 +204,8 @@ class Controls:
     if not CC.enabled or not CS.cruiseState.enabled:
       self.jve_auto_follow_override = False
       self.jve_follow_dwell = 0
+      if self.jve_auto_follow in (1, 2, 3):
+        self.jve_follow_bars = update_auto_follow_bars(self.jve_follow_bars, CS.vEgo, self.jve_auto_follow)
     elif any(not be.pressed and be.type == car.CarState.ButtonEvent.Type.gapAdjustCruise for be in CS.buttonEvents):
       # Any manual distance button press hands follow distance back to the driver until the next engagement
       self.jve_auto_follow_override = True

@@ -4,7 +4,7 @@ import numpy as np
 
 import openpilot.cereal.messaging as messaging
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
-from openpilot.common.constants import CV
+from openpilot.common.constants import ACCELERATION_DUE_TO_GRAVITY, CV
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
@@ -28,7 +28,7 @@ _A_TURN_DECEL = 1.2     # m/s^2 comfortable lookahead deceleration approaching a
 _TURN_PROFILE_SCALE = {1: 0.8, 2: 1.0, 3: 1.2}  # 1: Relaxed (Slower), 2: Standard, 3: Aggressive (Faster)
 
 
-def get_turn_speed_limit(model_msg, v_ego: float, turn_profile: int = 2) -> float:
+def get_turn_speed_limit(model_msg, v_ego: float, turn_profile: int = 2, roll: float = 0.0) -> float:
   if turn_profile <= 0 or len(model_msg.orientationRate.z) == 0 or len(model_msg.velocity.x) == 0:
     return V_CRUISE_MAX * CV.KPH_TO_MS
 
@@ -37,8 +37,9 @@ def get_turn_speed_limit(model_msg, v_ego: float, turn_profile: int = 2) -> floa
   n_pts = min(len(model_msg.orientationRate.z), len(model_msg.velocity.x), len(ModelConstants.T_IDXS))
   for i in range(n_pts):
     v_pred = max(float(model_msg.velocity.x[i]), 3.0)
-    yaw_rate = abs(float(model_msg.orientationRate.z[i]))
-    curvature = yaw_rate / v_pred
+    yaw_rate = float(model_msg.orientationRate.z[i])
+    lat_accel = abs(v_pred * yaw_rate - ACCELERATION_DUE_TO_GRAVITY * roll)
+    curvature = lat_accel / (v_pred ** 2)
     if curvature > 1e-4:
       v_curve = math.sqrt(ay_max / curvature)
       t_lookahead = max(ModelConstants.T_IDXS[i] - 1.0, 0.0)
@@ -86,7 +87,8 @@ class LongitudinalPlanner:
     cc_jve_active = (sm['carControl'].actuators.speed > 0) if cc_seen else self.jve_acc_control
     jve_active = self.jve_supported and cc_jve_active
     if jve_active:
-      v_cruise = min(v_cruise, get_turn_speed_limit(sm['modelV2'], v_ego, self.jve_slow_in_turns))
+      v_cruise = min(v_cruise, get_turn_speed_limit(sm['modelV2'], v_ego, self.jve_slow_in_turns,
+                                                    roll=sm['vehicleParameters'].roll))
     a_cruise_min = A_CRUISE_MIN
     if sm['controlsState'].forceDecel:
       v_cruise = 0.0
@@ -95,7 +97,8 @@ class LongitudinalPlanner:
     long_control_off = sm['controlsState'].longControlState == LongCtrlState.off
 
     # Reset current state when not engaged, or user is controlling the speed
-    reset_state = long_control_off if self.CP.openpilotLongitudinalControl else not sm['selfdriveState'].enabled
+    reset_state = long_control_off if self.CP.openpilotLongitudinalControl else (
+      not sm['selfdriveState'].enabled or (jve_active and (sm['carState'].gasPressed or sm['carState'].brakePressed)))
     # PCM cruise speed may be updated a few cycles later, check if initialized
     v_cruise_initialized = sm['carState'].vCruise != V_CRUISE_UNSET
     reset_state = reset_state or not v_cruise_initialized
@@ -126,7 +129,10 @@ class LongitudinalPlanner:
     else:
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
       # jvePilot hybrid ACC feeds modelV2 leads into MPC for openpilot 1.0 E2E lead-accel fusion
-      model_v2 = sm['modelV2'] if (jve_active and len(sm['modelV2'].leadsV3) >= 2) else None
+      leads = sm['modelV2'].leadsV3
+      has_model_leads = (len(leads) >= 2 and
+                         all(len(leads[i].a) == len(ModelConstants.LEAD_T_IDXS) for i in range(2)))
+      model_v2 = sm['modelV2'] if (jve_active and has_model_leads) else None
       self.mpc.update(model_v2, sm['radarState'], personality=mpc_personality)
 
     self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
@@ -149,7 +155,8 @@ class LongitudinalPlanner:
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
-    self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, self.output_a_target, self.dt, a_cruise_min)
+    v_cruise_ref = self.v_desired_filter.x if self.CP.openpilotLongitudinalControl else v_ego
+    self.a_cruise = get_cruise_accel(v_cruise, v_cruise_ref, self.a_cruise, self.output_a_target, self.dt, a_cruise_min)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)

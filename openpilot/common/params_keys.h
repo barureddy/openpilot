@@ -71,6 +71,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"JvePilotAccEco", {PERSISTENT, INT, "1"}},
     {"JvePilotAutoFollow", {PERSISTENT, INT, "2"}},
     {"JvePilotAutoResume", {PERSISTENT, BOOL, "1"}},
+    {"JvePilotE2eSpeed", {PERSISTENT, BOOL, "1"}},
     {"JvePilotSlowInTurns", {PERSISTENT, INT, "2"}},
     {"LanguageSetting", {PERSISTENT, STRING, "en"}},
     {"LastAthenaPingTime", {CLEAR_ON_MANAGER_START, INT}},

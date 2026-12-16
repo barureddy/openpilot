@@ -27,10 +27,10 @@ def main():
   while True:
     sm.update()
     if sm.updated['modelV2']:
-      if sm.frame % 20 == 0:
+      if not sm['selfdriveState'].enabled and sm.frame % 4 == 0:
         # Main jvePilot toggle only takes effect while disengaged
-        if not sm['selfdriveState'].enabled:
-          longitudinal_planner.jve_acc_control = params.get_bool("JvePilotAccControl")
+        longitudinal_planner.jve_acc_control = params.get_bool("JvePilotAccControl")
+      if sm.frame % 20 == 0:
         longitudinal_planner.jve_slow_in_turns = params.get("JvePilotSlowInTurns", return_default=True)
       longitudinal_planner.update(sm)
       longitudinal_planner.publish(sm, pm)

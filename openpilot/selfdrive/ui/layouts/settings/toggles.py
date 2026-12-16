@@ -27,6 +27,10 @@ DESCRIPTIONS = {
     "When slowing for traffic, set the ACC speed below the target speed so the vehicle starts slowing sooner. " +
     "Set speed is only lowered for leads the driving model is confident about."
   ),
+  "JvePilotE2eSpeed": tr_noop(
+    "Allow openpilot 1.0's end-to-end driving model to modulate your ACC set speed for curves, traffic, and stops. " +
+    "When disabled, jvePilot only adjusts speed for lead cars and Slow in Turns."
+  ),
   "JvePilotSlowInTurns": tr_noop("Automatically reduce ACC set speed when approaching and driving through curves."),
   "JvePilotAutoFollow": tr_noop("Automatically adjust ACC follow distance bars and time gap based on vehicle speed."),
   "JvePilotAccEco": tr_noop("Limit how far above your current speed openpilot sets the ACC target speed when accelerating for smoother throttle response."),
@@ -80,6 +84,12 @@ class TogglesLayout(Widget):
       "JvePilotAccBraking": (
         lambda: tr("jvePilot ACC Braking"),
         DESCRIPTIONS["JvePilotAccBraking"],
+        "speed_limit.png",
+        False,
+      ),
+      "JvePilotE2eSpeed": (
+        lambda: tr("jvePilot E2E Speed Control"),
+        DESCRIPTIONS["JvePilotE2eSpeed"],
         "speed_limit.png",
         False,
       ),
@@ -193,7 +203,7 @@ class TogglesLayout(Widget):
       if param == "DisengageOnAccelerator":
         self._toggles["LongitudinalPersonality"] = self._long_personality_setting
         self._toggles["InitialCruiseSpeedKph"] = self._initial_cruise_speed
-      elif param == "JvePilotAccBraking":
+      elif param == "JvePilotE2eSpeed":
         self._toggles["JvePilotSlowInTurns"] = self._jve_slow_in_turns_setting
         self._toggles["JvePilotAutoFollow"] = self._jve_auto_follow_setting
         self._toggles["JvePilotAccEco"] = self._jve_acc_eco_setting
@@ -232,6 +242,7 @@ class TogglesLayout(Widget):
     self._toggles["JvePilotAccControl"].action_item.set_enabled(jve_available)
     self._toggles["JvePilotAutoResume"].action_item.set_enabled(jve_available)
     self._toggles["JvePilotAccBraking"].action_item.set_enabled(jve_enabled)
+    self._toggles["JvePilotE2eSpeed"].action_item.set_enabled(jve_enabled)
     self._jve_slow_in_turns_setting.action_item.set_enabled(jve_enabled)
     self._jve_auto_follow_setting.action_item.set_enabled(jve_enabled)
     self._jve_acc_eco_setting.action_item.set_enabled(jve_enabled)
