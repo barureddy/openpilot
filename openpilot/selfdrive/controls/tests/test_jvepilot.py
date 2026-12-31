@@ -2,7 +2,11 @@ from opendbc.car.structs import car
 from openpilot.cereal import log
 from openpilot.common.constants import CV
 from openpilot.selfdrive.controls.lib.jvepilot import (AUTO_FOLLOW_HYST, AUTO_FOLLOW_THRESHOLDS, BARS_TO_PERSONALITY,
-                                                       JVE_MIN_TARGET_SPEED, LEAD_MIN_PROB, get_jve_target_speed,
+                                                       FLOOR_CANCEL_A_TARGET, FLOOR_CANCEL_LEAD_MAX_DIST,
+                                                       FLOOR_CANCEL_LEAD_MAX_VEL, FLOOR_CANCEL_LEAD_MIN_PROB,
+                                                       FLOOR_CANCEL_MAX_DECEL, FLOOR_CANCEL_MAX_HUD_SPEED,
+                                                       FLOOR_CANCEL_MIN_VEGO, JVE_MIN_TARGET_SPEED, LEAD_MIN_PROB,
+                                                       get_jve_target_speed, jve_should_cancel_for_lead,
                                                        jve_supported, update_auto_follow_bars)
 
 
@@ -64,9 +68,12 @@ def test_target_never_exceeds_driver_max():
 
 
 def test_eco_limits_headroom():
-  for eco, headroom in ((0, 5.0), (1, 3.0), (2, 1.8)):
+  # Eco Off (0) has no headroom cap and targets v_cruise directly
+  v_off = get_jve_target_speed(*_inputs(v_ego=20.0, v_cruise_kph=113.0, a_target=1.0, plan_v=25.0), eco=0, acc_braking=True)
+  assert abs(v_off - 113.0 * CV.KPH_TO_MS) < 1e-3
+  for eco, headroom in ((1, 3.0), (2, 1.8)):
     v = get_jve_target_speed(*_inputs(v_ego=20.0, a_target=1.0, plan_v=25.0), eco=eco, acc_braking=True)
-    assert v <= 20.0 + headroom + 1e-6
+    assert abs(v - (20.0 + headroom)) < 1e-6
 
 
 def test_acc_braking_toggle_undershoots_only_when_enabled():
@@ -373,7 +380,7 @@ def test_e2e_speed_toggle_and_chatter_deadband():
 
 def test_e2e_uses_springbock_model_velocity_x():
   # In openpilot 1.0, long_plan.speeds holds the fake-lead MPC trajectory on clear road while
-  # Springbock's E2E speed plan lives in modelV2.velocity.x.
+  # Springbock's E2E speed plan lives in modelV2.velocity.x. Slowdowns still follow modelV2.velocity.x.
   CS, plan, model = _inputs(v_ego=25.0, v_cruise_kph=112.7, acc_set_kph=112.7,
                             a_target=-0.4, plan_v=35.0, source="e2e")
   model_rw = log.ModelDataV2.new_message(**model.to_dict())
@@ -382,28 +389,73 @@ def test_e2e_uses_springbock_model_velocity_x():
   assert v_slow < 25.0
   assert abs(v_slow - 18.0) < 1e-3
 
-  # Holding steady speed below v_cruise with slight positive E2E accel noise (+0.05 m/s^2) follows modelV2.velocity.x
+  # On open road with non-negative E2E accel and flat modelV2.velocity.x, do NOT stall below v_cruise:
+  # allow climbing via Eco headroom (Eco 1 -> +3.0 m/s, Eco 0 -> v_cruise).
   CS2, plan2, model2 = _inputs(v_ego=20.0, v_cruise_kph=112.7, acc_set_kph=72.0,
                                a_target=0.05, plan_v=35.0, source="e2e")
   model2_rw = log.ModelDataV2.new_message(**model2.to_dict())
   model2_rw.velocity.x = [20.1] * 33
-  v_hold = get_jve_target_speed(CS2, plan2, model2_rw.as_reader(), eco=1, acc_braking=True)
-  assert abs(v_hold - (20.0 + 0.05 * 3.5)) < 1e-3
+  v_eco1 = get_jve_target_speed(CS2, plan2, model2_rw.as_reader(), eco=1, acc_braking=True)
+  assert abs(v_eco1 - 23.0) < 1e-3
+  v_eco0 = get_jve_target_speed(CS2, plan2, model2_rw.as_reader(), eco=0, acc_braking=True)
+  assert abs(v_eco0 - 112.7 * CV.KPH_TO_MS) < 1e-3
 
 
 def test_e2e_experimental_mode_modulates_target_speed():
-  # Experimental Mode (longitudinalPlanSource == e2e) modulates ACC set speed smoothly without jumping to v_cruise
+  # E2E slowdowns still lower ACC set speed below v_ego
   v_slow = get_jve_target_speed(*_inputs(v_ego=25.0, v_cruise_kph=112.7, acc_set_kph=112.7,
                                          a_target=-0.5, plan_v=23.0, source="e2e"), eco=1, acc_braking=True)
   assert v_slow < 25.0
 
-  v_hold = get_jve_target_speed(*_inputs(v_ego=20.0, v_cruise_kph=112.7, acc_set_kph=72.0,
+  # Flat/positive open-road E2E climbs smoothly via Eco headroom instead of stalling at v_ego
+  v_flat = get_jve_target_speed(*_inputs(v_ego=20.0, v_cruise_kph=112.7, acc_set_kph=72.0,
                                          a_target=0.0, plan_v=20.2, source="e2e"), eco=1, acc_braking=True)
-  assert abs(v_hold - 20.0) < 1e-3
+  assert abs(v_flat - 23.0) < 1e-3
 
   v_accel = get_jve_target_speed(*_inputs(v_ego=20.0, v_cruise_kph=112.7, acc_set_kph=72.0,
                                           a_target=0.5, plan_v=20.2, source="e2e"), eco=1, acc_braking=True)
-  assert abs(v_accel - (20.0 + 0.5 * 3.5)) < 1e-3
+  assert abs(v_accel - 23.0) < 1e-3
+
+  # Mild negative dip (-0.05) holds current ACC set speed without dropping or accelerating
+  v_dip = get_jve_target_speed(*_inputs(v_ego=20.0, v_cruise_kph=112.7, acc_set_kph=72.0,
+                                        a_target=-0.05, plan_v=20.0, source="e2e"), eco=1, acc_braking=True)
+  assert abs(v_dip - 72.0 * CV.KPH_TO_MS) < 1e-3
+
+
+def test_jve_should_cancel_for_lead():
+  def _make_case(enabled=True, gas=False, brake=False, standstill=False,
+                 v_ego=7.3, a_ego=0.19, hud=8.94, a_target=-1.88, should_stop=False,
+                 lead_prob=0.97, lead_x=17.8, lead_v=0.3):
+    CS = car.CarState(vEgo=v_ego, aEgo=a_ego, gasPressed=gas, brakePressed=brake, standstill=standstill,
+                      cruiseState={"enabled": enabled, "speed": hud, "standstill": standstill}).as_reader()
+    plan = log.LongitudinalPlan.new_message(aTarget=a_target, shouldStop=should_stop).as_reader()
+    model = log.ModelDataV2.new_message()
+    if lead_prob is not None:
+      leads = model.init("leadsV3", 1)
+      leads[0].prob = lead_prob
+      leads[0].x = [lead_x]
+      leads[0].v = [lead_v]
+    return CS, plan, model.as_reader()
+
+  # Exact seg 49 truck-dropout scenario triggers cancel guard
+  assert jve_should_cancel_for_lead(*_make_case())
+  # shouldStop also triggers even if a_target is milder
+  assert jve_should_cancel_for_lead(*_make_case(a_target=-1.0, should_stop=True))
+
+  # Negative guards
+  assert not jve_should_cancel_for_lead(*_make_case(enabled=False))
+  assert not jve_should_cancel_for_lead(*_make_case(gas=True))
+  assert not jve_should_cancel_for_lead(*_make_case(brake=True))
+  assert not jve_should_cancel_for_lead(*_make_case(standstill=True))
+  assert not jve_should_cancel_for_lead(*_make_case(v_ego=FLOOR_CANCEL_MIN_VEGO))
+  assert not jve_should_cancel_for_lead(*_make_case(hud=FLOOR_CANCEL_MAX_HUD_SPEED + 0.1))
+  assert not jve_should_cancel_for_lead(*_make_case(v_ego=8.7, hud=8.94))  # within 0.4 m/s of HUD
+  assert not jve_should_cancel_for_lead(*_make_case(a_ego=FLOOR_CANCEL_MAX_DECEL))
+  assert not jve_should_cancel_for_lead(*_make_case(a_target=FLOOR_CANCEL_A_TARGET, should_stop=False))
+  assert not jve_should_cancel_for_lead(*_make_case(lead_prob=None))
+  assert not jve_should_cancel_for_lead(*_make_case(lead_prob=FLOOR_CANCEL_LEAD_MIN_PROB - 0.05))
+  assert not jve_should_cancel_for_lead(*_make_case(lead_x=FLOOR_CANCEL_LEAD_MAX_DIST))
+  assert not jve_should_cancel_for_lead(*_make_case(lead_v=FLOOR_CANCEL_LEAD_MAX_VEL))
 
 
 def test_desire_helper_aborts_lane_change_on_blindspot():

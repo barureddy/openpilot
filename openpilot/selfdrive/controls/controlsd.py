@@ -20,7 +20,8 @@ from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, S
 from openpilot.selfdrive.controls.lib.latcontrol_curvature import LatControlCurvature
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
-from openpilot.selfdrive.controls.lib.jvepilot import (AUTO_FOLLOW_DWELL_FRAMES, get_jve_target_speed, jve_supported,
+from openpilot.selfdrive.controls.lib.jvepilot import (AUTO_FOLLOW_DWELL_FRAMES, FLOOR_CANCEL_DWELL_FRAMES,
+                                                       get_jve_target_speed, jve_should_cancel_for_lead, jve_supported,
                                                        update_auto_follow_bars)
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
@@ -59,6 +60,8 @@ class Controls:
     self.jve_follow_bars = 2
     self.jve_follow_dwell = 0
     self.jve_auto_follow_override = False
+    self.jve_floor_cancel_frames = 0
+    self.jve_floor_cancel_active = False
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
@@ -188,8 +191,20 @@ class Controls:
       CC.orientationNED = self.calibrated_pose.orientation.xyz.tolist()
       CC.angularVelocity = self.calibrated_pose.angular_velocity.xyz.tolist()
 
+    if self.jve_acc_control and CC.enabled and CS.cruiseState.enabled:
+      if jve_should_cancel_for_lead(CS, self.sm['longitudinalPlan'], self.sm['modelV2']):
+        self.jve_floor_cancel_frames += 1
+        if self.jve_floor_cancel_frames >= FLOOR_CANCEL_DWELL_FRAMES:
+          self.jve_floor_cancel_active = True
+      else:
+        self.jve_floor_cancel_frames = 0
+    else:
+      self.jve_floor_cancel_frames = 0
+      self.jve_floor_cancel_active = False
+
     CC.cruiseControl.override = CC.enabled and not CC.longActive and self.CP.openpilotLongitudinalControl
-    CC.cruiseControl.cancel = CS.cruiseState.enabled and (not CC.enabled or not self.CP.pcmCruise)
+    CC.cruiseControl.cancel = (CS.cruiseState.enabled and (not CC.enabled or not self.CP.pcmCruise)) or \
+                              (self.jve_floor_cancel_active and CS.cruiseState.enabled)
     CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and not self.sm['longitudinalPlan'].shouldStop
     if self.jve_supported:
       # jvePilot Auto Resume toggle and pedal/fault guards only apply to Chrysler stock-ACC cars

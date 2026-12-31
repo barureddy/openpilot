@@ -17,6 +17,8 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.gps import get_gps_location_service
 
 from openpilot.selfdrive.car.car_events import CarEvents
+from openpilot.selfdrive.controls.lib.jvepilot import (FLOOR_CANCEL_DWELL_FRAMES, jve_should_cancel_for_lead,
+                                                       jve_supported)
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
@@ -118,6 +120,8 @@ class SelfdriveD:
     self.initialized = False
     self.enabled = False
     self.active = False
+    self.jve_supported = jve_supported(self.CP)
+    self.jve_floor_cancel_frames = 0
     self.mismatch_counter = 0
     self.cruise_mismatch_counter = 0
     self.last_steering_pressed_frame = 0
@@ -447,11 +451,19 @@ class SelfdriveD:
       if undershooting and turning and lac.saturated:
         self.events.add(EventName.steerSaturated)
 
-    # Check for FCW
+    # Check for FCW (including jvePilot <20 mph floor stopped-lead radar-dropout cancel warning)
+    if self.jve_supported and self.enabled and CS.cruiseState.enabled:
+      if jve_should_cancel_for_lead(CS, self.sm['longitudinalPlan'], self.sm['modelV2']):
+        self.jve_floor_cancel_frames += 1
+      else:
+        self.jve_floor_cancel_frames = 0
+    else:
+      self.jve_floor_cancel_frames = 0
+    jve_floor_fcw = self.jve_floor_cancel_frames >= FLOOR_CANCEL_DWELL_FRAMES
     stock_long_is_braking = self.enabled and not self.CP.openpilotLongitudinalControl and CS.aEgo < -1.25
     model_fcw = self.sm['modelV2'].meta.hardBrakePredicted and not CS.brakePressed and not stock_long_is_braking
     planner_fcw = self.sm['longitudinalPlan'].fcw and self.enabled
-    if (planner_fcw or model_fcw) and not self.CP.notCar:
+    if (planner_fcw or model_fcw or jve_floor_fcw) and not self.CP.notCar:
       self.events.add(EventName.fcw)
 
     # GPS checks

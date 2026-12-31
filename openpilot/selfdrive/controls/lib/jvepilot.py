@@ -10,8 +10,20 @@ from openpilot.common.constants import CV
 LongitudinalPersonality = log.LongitudinalPersonality
 LongitudinalPlanSource = log.LongitudinalPlan.LongitudinalPlanSource
 
-# ACC Eco: max target-speed lead over current speed while accelerating (m/s), by setting 0=Off, 1=Eco 1, 2=Eco 2
-ECO_HEADROOM = {0: 5.0, 1: 3.0, 2: 1.8}
+# ACC Eco: max target-speed lead over current speed while accelerating (m/s), by setting 0=Off (uncapped), 1=Eco 1, 2=Eco 2
+ECO_HEADROOM = {0: None, 1: 3.0, 2: 1.8}
+
+# Floor-cancel safety guard: cancels stock ACC when pinned at the ~20 mph minimum set-speed floor
+# and failing to brake for a high-confidence close slow/stopped vision lead (e.g. radar dropout).
+FLOOR_CANCEL_MAX_HUD_SPEED = 9.2   # m/s (~20.6 mph)
+FLOOR_CANCEL_MIN_VEGO = 2.0        # m/s (~4.5 mph)
+FLOOR_CANCEL_VEGO_MARGIN = 0.4     # m/s below HUD set speed
+FLOOR_CANCEL_MAX_DECEL = -0.25     # m/s^2 (stock ACC is not braking / is accelerating)
+FLOOR_CANCEL_A_TARGET = -1.5       # m/s^2 (openpilot demanding hard braking)
+FLOOR_CANCEL_LEAD_MIN_PROB = 0.75
+FLOOR_CANCEL_LEAD_MAX_DIST = 25.0  # m
+FLOOR_CANCEL_LEAD_MAX_VEL = 3.5    # m/s (~7.8 mph)
+FLOOR_CANCEL_DWELL_FRAMES = 35     # 0.35 s @ 100 Hz
 
 # Auto Follow: speed thresholds (m/s) for stepping stock ACC follow-distance bars 1->2, 2->3 and 3->4.
 # Raised above 12-18 mph urban stop-and-go with a ~3.4 mph hysteresis band to prevent 1<->2 bar hunting.
@@ -80,11 +92,12 @@ def get_jve_target_speed(CS, long_plan, model_v2, eco: int, acc_braking: bool,
     return float(max(0.0, v_cruise))
   if CS.cruiseState.standstill:
     return float(max(0.0, float(CS.cruiseState.speed) if CS.cruiseState.speed > 0 else v_cruise))
+  eco_headroom = ECO_HEADROOM.get(eco, ECO_HEADROOM[1])
   if e2e_active and not e2e_speed:
     # E2E speed modulation disabled: keep Cruise + Eco headroom without E2E slowdowns/stops
-    eco_headroom = ECO_HEADROOM.get(eco, ECO_HEADROOM[1])
+    v_open = v_cruise if eco_headroom is None else min(v_cruise, float(CS.vEgo) + eco_headroom)
     return float(max(JVE_MIN_TARGET_SPEED,
-                     v_cruise if float(CS.vEgo) >= v_cruise - 2.0 else min(v_cruise, float(CS.vEgo) + eco_headroom)))
+                     v_cruise if float(CS.vEgo) >= v_cruise - 2.0 else v_open))
 
   a_target = float(long_plan.aTarget)
   v_ego = float(CS.vEgo)
@@ -110,27 +123,31 @@ def get_jve_target_speed(CS, long_plan, model_v2, eco: int, acc_braking: bool,
       # Highway chatter deadband: ignore mild E2E dips within 1.0 m/s of vEgo so ACC set speed doesn't oscillate
       if v_traj < v_ego - 1.0:
         v_target = min(v_cruise, v_traj)
-      elif CS.cruiseState.speed > 0:
-        v_target = min(v_cruise, float(CS.cruiseState.speed))
+      elif a_target < -0.02:
+        if CS.cruiseState.speed > 0:
+          v_target = min(v_cruise, float(CS.cruiseState.speed))
+        else:
+          v_target = min(v_cruise, max(v_plan, v_ego))
       else:
-        v_target = min(v_cruise, max(v_plan, v_ego))
+        # Flat open-road E2E (-0.02 <= a_target <= 0.0): allow climbing toward v_cruise / Eco headroom
+        v_open = v_cruise if eco_headroom is None else min(v_cruise, v_ego + eco_headroom)
+        v_target = max(v_open, min(v_cruise, float(CS.cruiseState.speed))) if CS.cruiseState.speed > 0 else v_open
     else:
       v_target = v_cruise
   else:
-    eco_headroom = ECO_HEADROOM.get(eco, ECO_HEADROOM[1])
-    v_target = min(v_cruise, v_ego + eco_headroom)
+    v_target = v_cruise if eco_headroom is None else min(v_cruise, v_ego + eco_headroom)
     if lead_idx is not None:
       if v_traj < v_ego:
         v_target = min(v_target, v_traj)
       else:
-        v_lead_headroom = max(v_traj, v_ego + min(eco_headroom, max(a_target * 3.5, 1.5)))
-        v_target = min(v_target, v_lead_headroom)
+        v_lead_headroom = v_ego + max(a_target * 3.5, 1.5)
+        if eco_headroom is not None:
+          v_lead_headroom = min(v_lead_headroom, v_ego + eco_headroom)
+        v_target = min(v_target, max(v_traj, v_lead_headroom))
     elif e2e_active:
-      if v_traj < v_ego:
+      # Keep E2E slowdowns, but don't cap open-road acceleration to flat modelV2.velocity.x
+      if v_traj < v_ego - 1.0:
         v_target = min(v_target, v_traj)
-      else:
-        v_e2e_headroom = max(v_traj, v_ego + min(eco_headroom, a_target * 3.5))
-        v_target = min(v_target, v_e2e_headroom)
 
   # Don't lower the stock ACC set speed for a low-confidence (possibly phantom) lead unless radar confirms one.
   if lead_idx is not None and not radar_lead:
@@ -146,3 +163,23 @@ def get_jve_target_speed(CS, long_plan, model_v2, eco: int, acc_braking: bool,
   # CarController treats CC.actuators.speed == 0.0 as jvePilot disabled; clamp active targets > 0 so
   # shouldStop / hard braking still step stock ACC down to its minimum set speed.
   return float(max(JVE_MIN_TARGET_SPEED, v_target))
+
+
+def jve_should_cancel_for_lead(CS, long_plan, model_v2) -> bool:
+  """Return True when stock ACC is pinned at its minimum floor and not braking for a close slow/stopped vision lead."""
+  if not CS.cruiseState.enabled or CS.gasPressed or CS.brakePressed or CS.standstill:
+    return False
+  hud = float(CS.cruiseState.speed)
+  v_ego = float(CS.vEgo)
+  if not (v_ego > FLOOR_CANCEL_MIN_VEGO and 0.0 < hud <= FLOOR_CANCEL_MAX_HUD_SPEED and v_ego < hud - FLOOR_CANCEL_VEGO_MARGIN):
+    return False
+  if float(CS.aEgo) <= FLOOR_CANCEL_MAX_DECEL:
+    return False
+  if not (float(long_plan.aTarget) < FLOOR_CANCEL_A_TARGET or bool(long_plan.shouldStop)):
+    return False
+  if len(model_v2.leadsV3) == 0:
+    return False
+  lead0 = model_v2.leadsV3[0]
+  return (float(lead0.prob) >= FLOOR_CANCEL_LEAD_MIN_PROB and
+          len(lead0.x) > 0 and 0.0 < float(lead0.x[0]) < FLOOR_CANCEL_LEAD_MAX_DIST and
+          len(lead0.v) > 0 and float(lead0.v[0]) < FLOOR_CANCEL_LEAD_MAX_VEL)
