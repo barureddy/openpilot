@@ -25,13 +25,8 @@ FLOOR_CANCEL_LEAD_MAX_DIST = 25.0  # m
 FLOOR_CANCEL_LEAD_MAX_VEL = 3.5    # m/s (~7.8 mph)
 FLOOR_CANCEL_DWELL_FRAMES = 35     # 0.35 s @ 100 Hz
 
-# Auto Follow: speed thresholds (m/s) for stepping stock ACC follow-distance bars 1->2, 2->3 and 3->4.
-# Raised above 12-18 mph urban stop-and-go with a ~3.4 mph hysteresis band to prevent 1<->2 bar hunting.
-AUTO_FOLLOW_THRESHOLDS = {
-  1: (7.6, 13.4, 21.5),   # Relaxed profile: 17 / 30 / 48 mph (longer distance sooner)
-  2: (9.4, 16.1, 25.5),   # Standard profile: 21 / 36 / 57 mph
-  3: (11.2, 18.8, 29.1),  # Aggressive profile: 25 / 42 / 65 mph (closer following)
-}
+# Auto Follow: fixed bars for Aggressive (1) and Standard/Default (2); Relaxed/Conservative uses 3 below ~45 mph and 4 on highway.
+AUTO_FOLLOW_RELAXED_HIGHWAY_SPEED = 20.1  # m/s (~45 mph)
 AUTO_FOLLOW_HYST = 1.5  # m/s (~3.4 mph; 6.7 mph total deadband)
 AUTO_FOLLOW_DWELL_FRAMES = 300  # 3.0 s @ 100 Hz sustained demand before stepping follow-distance bars
 
@@ -56,15 +51,18 @@ def jve_supported(CP) -> bool:
 
 
 def update_auto_follow_bars(bars: int, v_ego: float, profile: int) -> int:
-  """Step follow-distance bars (1..4) up/down with speed, using hysteresis. Returns the new bar count."""
-  thresholds = AUTO_FOLLOW_THRESHOLDS.get(profile)
-  if thresholds is None:
+  """Map Auto Follow profile to stock ACC bars (1..4): Aggressive=1, Standard=2, Relaxed=3 (city) / 4 (highway)."""
+  if profile == 3:
+    return 1
+  if profile == 2:
+    return 2
+  if profile == 1:
+    bars = 3 if int(bars) < 3 else min(int(bars), 4)
+    if bars == 3 and v_ego > AUTO_FOLLOW_RELAXED_HIGHWAY_SPEED + AUTO_FOLLOW_HYST:
+      return 4
+    if bars == 4 and v_ego < AUTO_FOLLOW_RELAXED_HIGHWAY_SPEED - AUTO_FOLLOW_HYST:
+      return 3
     return bars
-  bars = min(max(int(bars), 1), 4)
-  while bars < 4 and v_ego > thresholds[bars - 1] + AUTO_FOLLOW_HYST:
-    bars += 1
-  while bars > 1 and v_ego < thresholds[bars - 2] - AUTO_FOLLOW_HYST:
-    bars -= 1
   return bars
 
 
@@ -120,16 +118,16 @@ def get_jve_target_speed(CS, long_plan, model_v2, eco: int, acc_braking: bool,
     if lead_idx is not None:
       v_target = min(v_cruise, v_traj if v_traj < v_ego else max(v_plan, v_ego))
     elif e2e_active:
-      # Highway chatter deadband: ignore mild E2E dips within 1.0 m/s of vEgo so ACC set speed doesn't oscillate
-      if v_traj < v_ego - 1.0:
+      # Require genuine E2E deceleration (a_target <= -0.05 and deep v_traj dip) to avoid highway ping-ponging
+      if a_target <= -0.05 and v_traj <= v_ego - 1.4:
         v_target = min(v_cruise, v_traj)
-      elif a_target < -0.02:
+      elif a_target <= -0.05:
         if CS.cruiseState.speed > 0:
           v_target = min(v_cruise, float(CS.cruiseState.speed))
         else:
           v_target = min(v_cruise, max(v_plan, v_ego))
       else:
-        # Flat open-road E2E (-0.02 <= a_target <= 0.0): allow climbing toward v_cruise / Eco headroom
+        # Flat open-road E2E (-0.05 < a_target <= 0.0): allow climbing toward v_cruise / Eco headroom
         v_open = v_cruise if eco_headroom is None else min(v_cruise, v_ego + eco_headroom)
         v_target = max(v_open, min(v_cruise, float(CS.cruiseState.speed))) if CS.cruiseState.speed > 0 else v_open
     else:
@@ -144,10 +142,6 @@ def get_jve_target_speed(CS, long_plan, model_v2, eco: int, acc_braking: bool,
         if eco_headroom is not None:
           v_lead_headroom = min(v_lead_headroom, v_ego + eco_headroom)
         v_target = min(v_target, max(v_traj, v_lead_headroom))
-    elif e2e_active:
-      # Keep E2E slowdowns, but don't cap open-road acceleration to flat modelV2.velocity.x
-      if v_traj < v_ego - 1.0:
-        v_target = min(v_target, v_traj)
 
   # Don't lower the stock ACC set speed for a low-confidence (possibly phantom) lead unless radar confirms one.
   if lead_idx is not None and not radar_lead:

@@ -1,7 +1,8 @@
 from opendbc.car.structs import car
 from openpilot.cereal import log
 from openpilot.common.constants import CV
-from openpilot.selfdrive.controls.lib.jvepilot import (AUTO_FOLLOW_HYST, AUTO_FOLLOW_THRESHOLDS, BARS_TO_PERSONALITY,
+from openpilot.selfdrive.controls.lib.jvepilot import (AUTO_FOLLOW_HYST, AUTO_FOLLOW_RELAXED_HIGHWAY_SPEED,
+                                                       BARS_TO_PERSONALITY,
                                                        FLOOR_CANCEL_A_TARGET, FLOOR_CANCEL_LEAD_MAX_DIST,
                                                        FLOOR_CANCEL_LEAD_MAX_VEL, FLOOR_CANCEL_LEAD_MIN_PROB,
                                                        FLOOR_CANCEL_MAX_DECEL, FLOOR_CANCEL_MAX_HUD_SPEED,
@@ -17,18 +18,20 @@ def test_jve_supported():
 
 
 def test_auto_follow_steps_and_hysteresis():
-  for profile, thresholds in AUTO_FOLLOW_THRESHOLDS.items():
-    bars = 1
-    for v in [x * 0.1 for x in range(400)]:  # accelerate 0 -> 40 m/s
-      new = update_auto_follow_bars(bars, v, profile)
-      assert new >= bars
-      bars = new
-    assert bars == 4
+  # Aggressive (3) is always 1 bar; Standard/Default (2) is always 2 bars across all speeds
+  for v in (0.0, 10.0, 20.0, 30.0, 40.0):
+    assert update_auto_follow_bars(4, v, 3) == 1
+    assert update_auto_follow_bars(1, v, 3) == 1
+    assert update_auto_follow_bars(4, v, 2) == 2
+    assert update_auto_follow_bars(1, v, 2) == 2
 
-    # just below an up-threshold + hysteresis: no change; well below down-threshold: steps down
-    assert update_auto_follow_bars(1, thresholds[0] + AUTO_FOLLOW_HYST - 0.01, profile) == 1
-    assert update_auto_follow_bars(2, thresholds[0] - AUTO_FOLLOW_HYST + 0.01, profile) == 2
-    assert update_auto_follow_bars(4, 0.0, profile) == 1
+  # Relaxed/Conservative (1) uses 3 bars below ~45 mph and 4 bars on highway with hysteresis
+  assert update_auto_follow_bars(1, 0.0, 1) == 3
+  assert update_auto_follow_bars(3, AUTO_FOLLOW_RELAXED_HIGHWAY_SPEED + AUTO_FOLLOW_HYST - 0.01, 1) == 3
+  assert update_auto_follow_bars(3, AUTO_FOLLOW_RELAXED_HIGHWAY_SPEED + AUTO_FOLLOW_HYST + 0.01, 1) == 4
+  assert update_auto_follow_bars(4, AUTO_FOLLOW_RELAXED_HIGHWAY_SPEED - AUTO_FOLLOW_HYST + 0.01, 1) == 4
+  assert update_auto_follow_bars(4, AUTO_FOLLOW_RELAXED_HIGHWAY_SPEED - AUTO_FOLLOW_HYST - 0.01, 1) == 3
+  assert update_auto_follow_bars(4, 0.0, 1) == 3
 
 
 def test_auto_follow_off_profile_is_noop():
@@ -420,6 +423,17 @@ def test_e2e_experimental_mode_modulates_target_speed():
   v_dip = get_jve_target_speed(*_inputs(v_ego=20.0, v_cruise_kph=112.7, acc_set_kph=72.0,
                                         a_target=-0.05, plan_v=20.0, source="e2e"), eco=1, acc_braking=True)
   assert abs(v_dip - 72.0 * CV.KPH_TO_MS) < 1e-3
+
+
+def test_e2e_positive_accel_does_not_pause_around_30mph():
+  # Jan 1 1d--15 regression: coming out of a curve at ~33.5 mph (15.0 m/s) with aTarget=+0.08
+  # and modelV2.velocity.x lagging at 29 mph (13.0 m/s) must never drag target down to 13.0 m/s.
+  CS, plan, model = _inputs(v_ego=15.0, v_cruise_kph=105.0, acc_set_kph=50.0,
+                            a_target=0.08, plan_v=16.5, source="e2e")
+  model_rw = log.ModelDataV2.new_message(**model.to_dict())
+  model_rw.velocity.x = [13.0] * 33
+  assert abs(get_jve_target_speed(CS, plan, model_rw.as_reader(), eco=1, acc_braking=True) - 18.0) < 1e-3
+  assert abs(get_jve_target_speed(CS, plan, model_rw.as_reader(), eco=0, acc_braking=True) - 105.0 * CV.KPH_TO_MS) < 1e-3
 
 
 def test_jve_should_cancel_for_lead():
